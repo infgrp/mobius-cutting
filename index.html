@@ -150,8 +150,70 @@ function loop() {
 // ───────── 체험관 ─────────
 camera.position.set(0, 5.2, 8.2); controls.target.set(0, 0, 0);
 addFloor(-2.6, 50);
-const TAU = Math.PI * 2, R = 2.6, W = 0.95;
-let n = 1, cuts = 2, prog = 0, gap = 0.16, play = false, ant = true;
+// ── 펼치기 계산 (THREE 없이 배열로만: node 로도 검증한다) ──
+const TAU = Math.PI * 2, R = 2.6, W = 0.95, AMAX = 1.45;
+const add = (a, b, s = 1) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const sm = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+// 띠의 가운데 선 C(u) 와 폭 방향 d(u): 띠 위의 점은 C + v·d
+const Cc = (u) => [R * Math.cos(u), 0, R * Math.sin(u)];
+const Dd = (n, u) => { const h = (n * u) / 2; return [Math.cos(h) * Math.cos(u), Math.sin(h), Math.cos(h) * Math.sin(u)]; };
+// 다 자른 뒤의 조각들. 홀수 번 꼬았으면 양쪽 가장자리 조각이 하나로 이어져 두 바퀴(4π)를 돈다
+function pieceList(n, m) {
+  const out = [], vcOf = (s) => -W + (2 * W * (s + 0.5)) / m;
+  if (n % 2 === 0) for (let s = 0; s < m; s++) out.push({ s, vc: vcOf(s), per: TAU, col: s });
+  else { out.push({ s: m - 1, vc: vcOf(m - 1), per: 2 * TAU, col: 0 }); if (m === 3) out.push({ s: 1, vc: 0, per: TAU, col: 1, mob: true }); }
+  return out;
+}
+// 풀린 모양(둥근 고리)이 정해져 있는 경우의 목표 곡선. 없으면 null → 벌리기까지만 한다
+const LIFT = 0.55; let HOPF = 1, RG = { ax: 0, sg: 1, ang: Math.PI }, BUMP = 1.2;
+function target(n, m, pc, u) {
+  if (n === 0) { const r = R + pc.vc; return [r * Math.cos(u), (pc.s - (m - 1) / 2) * 1.5, r * Math.sin(u)]; }
+  if (n === 1 && m === 2) { const a = u / 2; return [2 * R * Math.cos(a), LIFT, 2 * R * Math.sin(a)]; }
+  if (n === 2 && m === 2) return pc.s === 0 ? [-0.55 * R + R * Math.cos(u), LIFT, R * Math.sin(u)] : [0.55 * R + R * Math.cos(u), LIFT + R * Math.sin(u) * HOPF, 0];
+  if (n === 1 && m === 3 && !pc.mob) { const a = u / 2; return [2 * R * Math.cos(a) + 1.3, LIFT, 2 * R * Math.sin(a)]; }
+  return null;
+}
+const hasTarget = (n, m) => n === 0 || (n === 1) || (n === 2 && m === 2);
+// 가운데 뫼비우스 띠(1번 꼬고 3등분)는 모양을 바꾸지 않고 통째로 세워서 큰 고리에 걸어 둔다
+function rigid(n, m, pc, e, p) {
+  if (!(n === 1 && m === 3 && pc.mob) || e <= 0) return p;
+  const a = (Math.PI / 2) * e * RG.sg, c = Math.cos(a), s = Math.sin(a), q = RG.ax === 0 ? [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c] : [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+  return [q[0] + (2 * R * Math.cos(RG.ang) + 1.3) * e, q[1] + LIFT * e, q[2] + 2 * R * Math.sin(RG.ang) * e];
+}
+// 조각 하나의 띠: 가운데 선 점들 pts 와 폭 방향 dirs (N 등분, 닫힌 곡선)
+//  k: 벌린 정도(가운데 선을 폭 방향으로 k 배 밀어낸다), e: 둥근 고리로 푸는 정도(0~1)
+function ribbon(n, m, pc, k, e, N) {
+  const us = []; for (let i = 0; i < N; i++) us.push((i / N) * pc.per);
+  const infl = (u) => add(Cc(u), Dd(n, u), pc.vc * k);
+  if (pc.mob || e <= 0 || !target(n, m, pc, 0)) {
+    const rot = (v) => { const o = rigid(n, m, pc, e, v), z = rigid(n, m, pc, e, [0, 0, 0]); return [o[0] - z[0], o[1] - z[1], o[2] - z[2]]; };
+    return { pts: us.map((u) => rigid(n, m, pc, e, infl(u))), dirs: us.map((u) => rot(Dd(n, u))), flip: !!pc.mob, twist: null };
+  }
+  // 가운데 선은 벌린 모양에서 목표 고리로 옮겨 가고, 폭 방향은 '비틀림 없는 틀'에 꼬임을 고르게 실어 다시 만든다.
+  // 닫힌 띠의 꼬임 총량 Θ 는 e 를 조금씩 올리며 이어 붙여 구한다(끊기지 않게).
+  const curve = (ee) => us.map((u) => { const p = mix(infl(u), target(n, m, pc, u), sm(ee)); if (n === 1) p[1] += BUMP * Math.sin(Math.PI * sm(ee)) * Math.sin(u / 2); return p; });   // 푸는 동안 위아래 가닥이 닿지 않게 더 띄운다
+  const frame = (P, b0) => {   // 평행 이동 틀과 한 바퀴 뒤의 어긋남 각 alpha
+    const T = P.map((p, i) => norm(add(P[(i + 1) % N], P[(i + N - 1) % N], -1))), B = []; let b = norm(add(b0, T[0], -dot(b0, T[0])));
+    for (let i = 0; i < N; i++) { b = norm(add(b, T[i], -dot(b, T[i]))); B.push(b); }
+    const bN = norm(add(b, T[0], -dot(b, T[0])));
+    return { T, B, alpha: Math.atan2(dot(cross(B[0], bN), T[0]), dot(B[0], bN)) };
+  };
+  const d0 = Dd(n, 0), f0 = frame(curve(0), d0), psi0 = [0];
+  for (let i = 1; i <= N; i++) {   // 처음 모양에서 원래 폭 방향이 틀에 대해 돈 각(이어 붙인 값)
+    const j = i % N, d = Dd(n, i === N ? pc.per : us[j]), a = Math.atan2(dot(cross(f0.B[j], d), f0.T[j]), dot(f0.B[j], d));
+    const want = i === N ? a - f0.alpha : a; let v = want; while (v - psi0[i - 1] > Math.PI) v -= TAU; while (v - psi0[i - 1] < -Math.PI) v += TAU; psi0.push(v);
+  }
+  let theta = psi0[N], fr = f0; const steps = Math.max(1, Math.ceil(e * 48));
+  for (let q = 1; q <= steps; q++) { fr = frame(curve((e * q) / steps), d0); let v = -fr.alpha; while (v - theta > Math.PI) v -= TAU; while (v - theta < -Math.PI) v += TAU; theta = v; }
+  const P = curve(e), se = sm(e), dirs = [];
+  for (let i = 0; i < N; i++) { const ps = (i / N) * theta + (1 - se) * (psi0[i] - (i / N) * psi0[N]), c = Math.cos(ps), s = Math.sin(ps), w = cross(fr.T[i], fr.B[i]); dirs.push(add([fr.B[i][0] * c, fr.B[i][1] * c, fr.B[i][2] * c], w, s)); }
+  return { pts: P, dirs, flip: false, twist: theta / Math.PI };
+}
+// ── 펼치기 계산 끝 ──
+let n = 1, cuts = 2, prog = 0, gap = 0.16, play = false, ant = true, unf = 0, playU = false, zoomK = 1;
 const grp = new THREE.Group(); scene.add(grp);
 const COLS = [0xffd98a, 0x8fd0ff, 0xff8fb8];
 // 띠 위의 점: u 는 둘레 방향, v 는 폭 방향
@@ -163,6 +225,7 @@ const RES = {
 function build() {
   clearGroup(grp);
   const m = cuts, odd = n % 2 === 1, done = prog >= 0.999, US = 260, VS = 5;
+  if (done && unf > 0) { buildUnfolded(); labels(true); return; }
   for (let s = 0; s < m; s++) {
     const comp = odd ? Math.min(s, m - 1 - s) : s;
     const pos = [], idx = [], v0 = -W + (2 * W * s) / m, v1 = -W + (2 * W * (s + 1)) / m, mid = (m - 1) / 2;
@@ -183,31 +246,69 @@ function build() {
     const v = -W + (2 * W * c) / m, pts = []; for (let i = 0; i <= 300; i++) pts.push(P((i / 300) * TAU, v).clone());
     const ln = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineDashedMaterial({ color: 0xff5a5a, dashSize: 0.14, gapSize: 0.1 })); ln.computeLineDistances(); ln.visible = prog < 0.999; grp.add(ln);
   }
+  labels(done);
+}
+function labels(done) {
+  const m = cuts, odd = n % 2 === 1;
   sTw(n === 0 ? "꼬지 않음 (보통 고리)" : `반 바퀴씩 ${n}번` + (odd ? " · 면이 하나" : " · 면이 둘"));
   sCut(cuts === 2 ? "가운데를 따라 한 줄" : "3분의 1 지점을 따라");
   sRes(done ? RES[cuts][n] : prog > 0 ? "자르는 중…" : "가위질 막대를 끝까지 밀어 보세요");
   const pieces = odd ? Math.ceil(m / 2) : m; sPieces(done ? pieces + "개" : "–");
+  const tw = (k) => (k ? `반 바퀴 ${k}번` : "꼬임 없음");
+  sEach(!done ? "–" : odd ? (m === 3 ? `긴 고리 ${tw(2 * n + 2)} · 가운데 띠 ${tw(n)}` : `긴 고리 ${tw(2 * n + 2)}`) : `고리마다 ${tw(n)}`);
+  unfEl.innerHTML = !done ? "다 자른 뒤에 펼칠 수 있습니다." : hasTarget(n, m) ? "막대를 밀면 먼저 조각 사이를 <b>벌리고</b>, 이어서 <b>둥근 고리로 풉니다</b>. 끊거나 뚫고 지나가지 않고 움직이기만 한 모양입니다. 띠가 몇 번 꼬였는지, 고리끼리 걸렸는지 돌려 보며 확인하세요."
+    : "막대를 밀면 조각 사이를 <b>벌립니다</b>. 이 조각은 매듭으로 묶였거나 여러 번 걸려 있어서 둥근 고리로는 풀리지 않습니다. 벌린 모양을 돌려 보며 어떻게 얽혔는지 확인하세요.";
+}
+// 다 자른 조각을 벌리고(앞 절반), 풀 수 있으면 둥근 고리로 푼다(뒤 절반)
+function buildUnfolded() {
+  const m = cuts, ok = hasTarget(n, m), e1 = sm(ok ? unf / 0.5 : unf), e = ok ? Math.min(1, Math.max(0, (unf - 0.5) / 0.5)) : 0, hw = W / m - gap / 2, VS = 4;
+  for (const pc of pieceList(n, m)) {
+    const k = Math.abs(pc.vc) > 1e-9 ? 1 + (AMAX / Math.abs(pc.vc) - 1) * e1 : 1, N = pc.per > 7 ? 400 : 220, rb = ribbon(n, m, pc, k, e, N), pos = [], idx = [];
+    for (let i = 0; i < N; i++) for (let j = 0; j <= VS; j++) { const w = -hw + (2 * hw * j) / VS, p = rb.pts[i], d = rb.dirs[i]; pos.push(p[0] + d[0] * w, p[1] + d[1] * w, p[2] + d[2] * w); }
+    for (let i = 0; i < N; i++) for (let j = 0; j < VS; j++) {
+      const wrap = i === N - 1, fl = wrap && rb.flip, a = i * (VS + 1) + j, a2 = a + 1, b = wrap ? (fl ? VS - j : j) : a + VS + 1, b2 = wrap ? (fl ? VS - j - 1 : j + 1) : b + 1;
+      idx.push(a, b, a2, b, b2, a2);
+    }
+    const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx); geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, std(COLS[pc.col], { side: THREE.DoubleSide, roughness: 0.6, metalness: 0.05 })); mesh.castShadow = true; grp.add(mesh);
+    for (const sg of [-1, 1]) {   // 가장자리 선: 꼬임이 잘 보이게
+      const pts = []; for (let i = 0; i <= N; i++) { const q = i % N, f = i === N && rb.flip ? -1 : 1, p = rb.pts[q], d = rb.dirs[q]; pts.push(new THREE.Vector3(p[0] + d[0] * hw * sg * f, p[1] + d[1] * hw * sg * f, p[2] + d[2] * hw * sg * f)); }
+      grp.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: sg < 0 ? 0x3a2f1a : 0xffffff })));
+    }
+  }
+}
+function setUnf(v, fromSlider) {
+  unf = prog >= 0.999 ? v : 0; if (!fromSlider) uS.set(unf);
+  const big = n === 1 ? 0.8 : n === 2 && cuts === 2 ? 0.3 : 0.12, e = hasTarget(n, cuts) ? Math.min(1, Math.max(0, (unf - 0.5) / 0.5)) : 0, kz = 1 + big * sm(e) + 0.12 * sm(unf * 2);
+  camera.position.sub(controls.target).multiplyScalar(kz / zoomK).add(controls.target); zoomK = kz;
+  antMesh.visible = ant && unf === 0; build();
 }
 const antMesh = new THREE.Mesh(new THREE.SphereGeometry(0.11, 16, 12), new THREE.MeshBasicMaterial({ color: 0xff5a5a })); scene.add(antMesh);
 const sc = new THREE.Group();   // 가위 대신 자르는 자리를 알려 주는 고리
 const ring = new THREE.Mesh(new THREE.TorusGeometry(0.2, 0.035, 10, 24), new THREE.MeshBasicMaterial({ color: 0xffffff })); sc.add(ring); scene.add(sc);
 
 ui.head("띠 만들기");
-ui.slider("붙이기 전에 꼰 횟수", 0, 4, 1, n, (v) => (v ? `반 바퀴 × ${v}` : "꼬지 않음"), (v) => { n = v; prog = 0; pS.set(0); build(); });
-ui.select("자르는 곳", [["2", "가운데를 따라 (2등분)"], ["3", "가장자리에서 3분의 1 지점 (3등분)"]], "2", (v) => { cuts = +v; prog = 0; pS.set(0); build(); });
+ui.slider("붙이기 전에 꼰 횟수", 0, 4, 1, n, (v) => (v ? `반 바퀴 × ${v}` : "꼬지 않음"), (v) => { n = v; prog = 0; pS.set(0); playU = false; setUnf(0); });
+ui.select("자르는 곳", [["2", "가운데를 따라 (2등분)"], ["3", "가장자리에서 3분의 1 지점 (3등분)"]], "2", (v) => { cuts = +v; prog = 0; pS.set(0); playU = false; setUnf(0); });
 ui.head("가위질");
-const pS = ui.slider("가위질", 0, 1, 0.005, 0, (v) => Math.round(v * 100) + "%", (v) => { prog = v; play = false; build(); });
-ui.button("▶ 자르기", () => { if (prog >= 0.999) prog = 0; play = true; }, true);
-ui.button("다시 붙이기", () => { prog = 0; play = false; pS.set(0); build(); });
+const pS = ui.slider("가위질", 0, 1, 0.005, 0, (v) => Math.round(v * 100) + "%", (v) => { prog = v; play = false; playU = false; setUnf(0); });
+ui.button("▶ 자르기", () => { if (prog >= 0.999) prog = 0; playU = false; setUnf(0); play = true; }, true);
+ui.button("다시 붙이기", () => { prog = 0; play = false; playU = false; pS.set(0); setUnf(0); });
 ui.slider("틈 벌리기", 0.04, 0.4, 0.01, gap, (v) => v.toFixed(2), (v) => { gap = v; build(); });
-ui.toggle("개미 걷게 하기", true, (v) => { ant = v; antMesh.visible = v; });
+ui.toggle("개미 걷게 하기", true, (v) => { ant = v; antMesh.visible = v && unf === 0; });
+ui.head("자른 것을 펼쳐 보기");
+const uS = ui.slider("펼치기", 0, 1, 0.005, 0, (v) => (v <= 0 ? "자른 그대로" : !hasTarget(n, cuts) ? `벌리기 ${Math.round(v * 100)}%` : v <= 0.5 ? `벌리기 ${Math.round(v * 200)}%` : `풀기 ${Math.round((v - 0.5) * 200)}%`), (v) => { playU = false; if (prog < 0.999) { uS.set(0); return; } setUnf(v, true); });
+ui.button("▶ 펼치기", () => { if (prog < 0.999) play = true; if (unf >= 0.999) setUnf(0); playU = true; }, true);
+ui.button("다시 모으기", () => { playU = false; setUnf(0); });
+const unfEl = ui.note("");
 ui.head("결과");
-const sTw = ui.stat("꼬임"), sCut = ui.stat("자르는 곳"), sPieces = ui.stat("조각 수"), resEl = ui.note("");
+const sTw = ui.stat("꼬임"), sCut = ui.stat("자르는 곳"), sPieces = ui.stat("조각 수"), sEach = ui.stat("조각의 꼬임"), resEl = ui.note("");
 const sRes = (t) => { resEl.innerHTML = "<b>" + t + "</b>"; };
 ui.note("다 자르면 <b>이어진 조각끼리 같은 색</b>으로 칠합니다. 자르기 전에 결과를 먼저 짐작해 보세요. <b>빨간 점</b>은 띠 위를 걷는 개미입니다. 뫼비우스 띠에서는 한 바퀴 돌면 뒷면에 와 있습니다.");
 build();
 onFrame((dt, t) => {
   if (play) { prog = Math.min(1, prog + dt * 0.16); pS.set(prog); if (prog >= 1) play = false; build(); }
+  else if (playU && prog >= 0.999) { const v = Math.min(1, unf + dt * 0.11); setUnf(v); if (v >= 1) playU = false; }
   const u = (t * 0.5) % (2 * TAU), e = 1e-3, v = cuts === 2 ? W * 0.55 : 0;
   const p = P(u, v), du = P(u + e, v).sub(p), dv = P(u, v + e).sub(p), nn = du.cross(dv).normalize();
   antMesh.position.copy(p).addScaledVector(nn, 0.13);
